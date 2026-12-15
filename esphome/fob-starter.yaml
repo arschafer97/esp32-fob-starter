@@ -1,0 +1,129 @@
+# ESP32 Fob Starter: presses a spare key fob's Lock and Remote start buttons from Home Assistant.
+#
+# Only TWO fob buttons are ever wired: Lock and Remote start. Never wire Unlock or Panic.
+# Safeties built into the board itself:
+#   - one start sequence at a time (a second press while running is ignored)
+#   - a cooldown between starts (default 30 min), so a stuck automation can't keep restarting the vehicle
+#   - both outputs forced OFF at boot
+#   - a hard cut if Remote start is ever held longer than max_hold_s
+#
+# Before flashing: copy secrets.example.yaml to secrets.yaml and fill it in (or use the ESPHome add-on's Secrets editor).
+# Then set the sequence below to what YOUR vehicle needs (check the owner's manual and test by hand with the fob first).
+
+substitutions:
+  name: fob-starter
+  friendly_name: Fob starter
+  lock_pin: GPIO25         # -> 1 kOhm -> transistor 1 base (bridges the fob's LOCK button)
+  start_pin: GPIO26        # -> 1 kOhm -> transistor 2 base (bridges the fob's REMOTE START button)
+  lock_presses: "6"        # tested value on a 2016 GM fob; many GM vehicles need only 1 (see docs/BUILD.pdf)
+  press_ms: "200"          # how long each Lock press lasts
+  gap_ms: "400"            # pause between Lock presses
+  before_hold_ms: "600"    # pause after the last Lock press
+  hold_s: "6"              # how long to hold Remote start
+  max_hold_s: "8"          # hard cut: Remote start is never held longer than this
+  cooldown_min: "30"       # minimum minutes between start sequences
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    priority: 600
+    then:
+      - output.turn_off: lock_pad
+      - output.turn_off: start_pad
+
+esp32:
+  board: esp32dev          # ESP32-WROOM-32 DevKit (30-pin). Change for your board.
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap: {}                   # fallback hotspot if Wi-Fi is down
+
+captive_portal:
+
+logger:
+
+api:
+  encryption:
+    key: !secret fob_starter_api_key
+
+ota:
+  - platform: esphome
+    password: !secret fob_starter_ota_password
+
+globals:
+  - id: last_start_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: ever_started
+    type: bool
+    initial_value: "false"
+  - id: start_on_ms        # when Remote start went down (0 = released)
+    type: uint32_t
+    initial_value: "0"
+
+output:
+  - platform: gpio
+    id: lock_pad
+    pin: ${lock_pin}
+  - platform: gpio
+    id: start_pad
+    pin: ${start_pin}
+
+script:
+  - id: start_sequence
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: 'return id(ever_started) && (millis() - id(last_start_ms)) < ${cooldown_min}UL * 60UL * 1000UL;'
+          then:
+            - logger.log: "Cooldown: start refused"
+          else:
+            - lambda: 'id(last_start_ms) = millis(); id(ever_started) = true;'
+            - repeat:
+                count: ${lock_presses}
+                then:
+                  - output.turn_on: lock_pad
+                  - delay: ${press_ms}ms
+                  - output.turn_off: lock_pad
+                  - delay: ${gap_ms}ms
+            - delay: ${before_hold_ms}ms
+            - lambda: 'id(start_on_ms) = millis();'
+            - output.turn_on: start_pad
+            - delay: ${hold_s}s
+            - output.turn_off: start_pad
+            - lambda: 'id(start_on_ms) = 0;'
+            - logger.log: "Start sequence sent"
+
+button:
+  - platform: template
+    name: Start vehicle
+    id: start_vehicle      # entity in Home Assistant: button.fob_starter_start_vehicle
+    icon: mdi:car-key
+    on_press:
+      - script.execute: start_sequence
+  - platform: template
+    name: Test lock press  # one Lock press only, for wiring tests (locking a locked vehicle is harmless)
+    entity_category: diagnostic
+    on_press:
+      - output.turn_on: lock_pad
+      - delay: ${press_ms}ms
+      - output.turn_off: lock_pad
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (id(start_on_ms) && millis() - id(start_on_ms) > ${max_hold_s}000UL) {
+            id(start_pad).turn_off(); id(start_on_ms) = 0;
+            ESP_LOGW("fob", "Remote start held too long: cut");
+          }
+
+sensor:
+  - platform: wifi_signal
+    name: Wi-Fi signal
+    update_interval: 5min
+  - platform: uptime
+    name: Uptime
